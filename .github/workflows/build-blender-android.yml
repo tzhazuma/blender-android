@@ -1,0 +1,624 @@
+name: Build Blender Android APK (official android branch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      blender_ref:
+        description: 'Upstream blender/blender ref (branch/tag/sha) on projects.blender.org'
+        required: true
+        default: 'android'
+      release_tag:
+        description: 'Release tag override (empty = auto v<version>-android-<shortsha>)'
+        required: false
+        default: ''
+      ninja_jobs:
+        description: 'Ninja parallel jobs'
+        required: false
+        default: '4'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: blender-android-apk-build
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  BLENDER_REF: ${{ inputs.blender_ref }}
+  RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+  NINJA_JOBS: ${{ inputs.ninja_jobs }}
+  ANDROID_NDK_VERSION: '28.2.13676358'
+  BLENDER_REPO_URL: 'https://projects.blender.org/blender/blender.git'
+  LIB_ANDROID_URL: 'https://projects.blender.org/blender/lib-android_arm64.git'
+  LIB_HOST_URL: 'https://projects.blender.org/blender/lib-linux_x64.git'
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: '6G'
+  CCACHE_COMPRESS: 'true'
+  CCACHE_COMPRESSLEVEL: '6'
+  CCACHE_NOHASHDIR: 'true'
+  CCACHE_SLOPPINESS: 'time_macros,include_file_mtime,include_file_ctime'
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  GIT_LFS_SKIP_SMUDGE: '0'
+  WORK: ${{ github.workspace }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout port repo (patches, scripts)
+        uses: actions/checkout@v4
+        with:
+          path: port-repo
+
+      - name: Set up JDK 21 (AGP 9.2 / Gradle 9.4.1)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Prepare runner (free disk, swap, apt tools, progress reporter)
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/emulator \
+            /opt/ghc /usr/share/dotnet /usr/local/share/boost /opt/microsoft /usr/local/share/powershell \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/R /usr/local/share/chromium 2>/dev/null || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          if ! swapon --show | grep -q swapfile; then
+            sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+            sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            ninja-build ccache nasm yasm git-lfs python3 python3-dev pkg-config \
+            libssl-dev libx11-dev libxi-dev libxxf86vm-dev libxfixes-dev libxrender-dev \
+            libgl1-mesa-dev libxkbcommon-dev libsm-dev libice-dev 2>&1 | tail -5
+          git config --global --add safe.directory '*'
+          git config --global lfs.concurrenttransfers 8
+          git lfs install >/dev/null 2>&1 || true
+          df -h /
+          free -h
+          mkdir -p "$WORK/logs" "$CCACHE_DIR"
+          ccache --max-size="$CCACHE_MAXSIZE" || true
+
+          cat > "$RUNNER_TEMP/helpers.sh" <<'EOS'
+          set -euo pipefail
+          begin() { echo "$*" > "$RUNNER_TEMP/status.txt"; : > "$RUNNER_TEMP/lastline.txt"; echo "== $*"; }
+          run_logged() {
+            local label="$1" log="$2"; shift 2
+            echo "$label" > "$RUNNER_TEMP/status.txt"
+            : > "$RUNNER_TEMP/lastline.txt"
+            "$@" > "$log" 2>&1 &
+            local pid=$!
+            local rc=0
+            while kill -0 "$pid" 2>/dev/null; do
+              sleep 20
+              local line
+              line=$(tr '\r' '\n' < "$log" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-300 || true)
+              if [ -n "$line" ]; then echo "$line" > "$RUNNER_TEMP/lastline.txt"; fi
+            done
+            wait "$pid" || rc=$?
+            return $rc
+          }
+          EOS
+
+          cat > "$RUNNER_TEMP/progress-reporter.sh" <<'EOS'
+          #!/usr/bin/env bash
+          REPO="tzhazuma/blender-android"
+          TITLE="[CI] Blender Android APK build progress"
+          LABEL="ci-progress"
+          BODY="$RUNNER_TEMP/issue-body.md"
+          gh label create "$LABEL" -R "$REPO" --color 1d76db --force >/dev/null 2>&1 || true
+          NUM=""
+          for i in 1 2 3 4 5; do
+            NUM=$(gh issue list -R "$REPO" --label "$LABEL" --state open --limit 30 --json number,title --jq "[.[]|select(.title==\"$TITLE\")][0].number // empty" 2>/dev/null) && break
+            sleep 5
+          done
+          if [ -z "$NUM" ]; then
+            printf '# Blender Android APK build progress\n\n(waiting for first report)\n' > "$BODY"
+            NUM=$(gh issue create -R "$REPO" --title "$TITLE" --label "$LABEL" --body-file "$BODY" 2>/dev/null | grep -oE '[0-9]+$' || true)
+          fi
+          [ -z "$NUM" ] && exit 0
+          while true; do
+            {
+              echo "# Blender Android APK build progress"
+              echo
+              echo "- Run: ${RUN_URL}"
+              echo "- Updated (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              echo "- Upstream: \`$(cat "$RUNNER_TEMP/upstream.txt" 2>/dev/null || echo pending)\`"
+              echo
+              echo "**Current step:** $(cat "$RUNNER_TEMP/status.txt" 2>/dev/null || echo '(starting)')"
+              echo
+              echo '```'
+              cat "$RUNNER_TEMP/lastline.txt" 2>/dev/null || true
+              echo '```'
+            } > "$BODY"
+            gh issue edit "$NUM" -R "$REPO" --body-file "$BODY" >/dev/null 2>&1 || true
+            sleep 90
+          done
+          EOS
+
+          chmod +x "$RUNNER_TEMP/progress-reporter.sh"
+          echo "Starting progress reporter"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            setsid nohup bash "$RUNNER_TEMP/progress-reporter.sh" >/dev/null 2>&1 < /dev/null &
+          sleep 1
+          echo "Prepare step done."
+
+      - name: Install Android SDK packages (platform 36, build-tools 36, NDK 28.2)
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMGR" ] || SDKMGR="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)"
+          echo "sdkmanager: $SDKMGR"
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          if ! run_logged "Installing Android SDK packages (platforms;android-36, build-tools;36.0.0, ndk;$ANDROID_NDK_VERSION)" "$WORK/logs/sdkmanager.log" \
+              "$SDKMGR" --install "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;$ANDROID_NDK_VERSION"; then
+            tail -40 "$WORK/logs/sdkmanager.log"; exit 1
+          fi
+          tail -5 "$WORK/logs/sdkmanager.log" || true
+          ls "$ANDROID_HOME/platforms/android-36" | head -3
+          ls "$ANDROID_HOME/build-tools/36.0.0" | head -3
+          ls "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" | head -5
+
+      - name: Clone Blender source (${{ inputs.blender_ref }}) and official prebuilt deps
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          cd "$WORK"
+          begin "Cloning Blender source ($BLENDER_REF) from projects.blender.org (LFS enabled)"
+          mkdir -p "$WORK/blender"
+          (
+            cd "$WORK/blender"
+            git init -q
+            git lfs install --local >/dev/null 2>&1 || true
+            git remote add origin "$BLENDER_REPO_URL"
+            git fetch --depth 1 origin "$BLENDER_REF"
+            git checkout -q -f FETCH_HEAD
+          ) > "$WORK/logs/clone-src.log" 2>&1 &
+          pid=$!
+          while kill -0 "$pid" 2>/dev/null; do
+            sleep 15
+            l=$(tr '\r' '\n' < "$WORK/logs/clone-src.log" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-300 || true)
+            if [ -n "$l" ]; then echo "clone-src: $l" > "$RUNNER_TEMP/lastline.txt"; fi
+          done
+          wait "$pid" || { tail -30 "$WORK/logs/clone-src.log"; echo "ERROR: source clone failed"; exit 1; }
+          SHA=$(git -C "$WORK/blender" rev-parse HEAD)
+          echo "Upstream source HEAD=$SHA"
+
+          ST_SIZE=$(stat -c %s "$WORK/blender/release/datafiles/startup.blend" 2>/dev/null || echo 0)
+          echo "release/datafiles/startup.blend size=$ST_SIZE"
+          if [ "$ST_SIZE" -lt 10000 ]; then
+            echo "startup.blend looks like an LFS pointer; running git lfs pull for release/"
+            (cd "$WORK/blender" && git lfs install --local && git lfs pull --include="release/**") > "$WORK/logs/lfs-pull.log" 2>&1 || true
+            tail -10 "$WORK/logs/lfs-pull.log" || true
+            ST_SIZE=$(stat -c %s "$WORK/blender/release/datafiles/startup.blend" 2>/dev/null || echo 0)
+            echo "after lfs pull startup.blend size=$ST_SIZE"
+            if [ "$ST_SIZE" -lt 10000 ]; then
+              echo "ERROR: Blender release LFS objects are missing (startup.blend is still a pointer). Refusing to build an APK with pointer datafiles."
+              exit 1
+            fi
+          fi
+          echo "git lfs files present: $(find "$WORK/blender/release" -name '*.blend' -size +10k | wc -l) .blend files >=10k"
+
+          for spec in "lib-linux_x64|$LIB_HOST_URL|linux_x64|Cloning host prebuilt deps lib-linux_x64" "lib-android_arm64|$LIB_ANDROID_URL|android_arm64|Cloning target prebuilt deps lib-android_arm64"; do
+            IFS='|' read -r label url dest status <<< "$spec"
+            begin "$status"
+            git clone --depth 1 "$url" "$WORK/blender/lib/$dest" > "$WORK/logs/clone-$dest.log" 2>&1 &
+            pid=$!
+            while kill -0 "$pid" 2>/dev/null; do
+              sleep 20
+              l=$(tr '\r' '\n' < "$WORK/logs/clone-$dest.log" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-300 || true)
+              if [ -n "$l" ]; then echo "clone-$dest: $l" > "$RUNNER_TEMP/lastline.txt"; fi
+            done
+            wait "$pid" || { tail -30 "$WORK/logs/clone-$dest.log"; echo "ERROR: clone $url failed"; exit 1; }
+            echo "Cloned $dest"
+          done
+          du -sh "$WORK/blender" "$WORK/blender/lib/linux_x64" "$WORK/blender/lib/android_arm64" || true
+          df -h /
+
+      - name: Record upstream version and apply 4 port patches in order
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          cd "$WORK/blender"
+          SHA=$(git rev-parse HEAD)
+          SHORT="${SHA:0:10}"
+          H=source/blender/blenkernel/BKE_blender_version.h
+          BV=$(grep -E '^#define BLENDER_VERSION ' "$H" | awk '{print $3}')
+          BP=$(grep -E '^#define BLENDER_VERSION_PATCH ' "$H" | awk '{print $3}')
+          BC=$(grep -E '^#define BLENDER_VERSION_CYCLE ' "$H" | awk '{print $3}')
+          MAJOR=$((BV / 100)); MINOR=$((BV % 100))
+          VERDIR="${MAJOR}.${MINOR}"
+          VERSION_NAME="${MAJOR}.${MINOR}.${BP}-${BC}"
+          VERSION_CODE=$((100000000 + MAJOR * 1000000 + MINOR * 10000 + BP * 100))
+          echo "Upstream commit: $SHA ($BLENDER_REF)"
+          echo "Blender version: name=$VERSION_NAME code=$VERSION_CODE verdir=$VERDIR"
+          {
+            echo "UPSTREAM_SHA=$SHA"
+            echo "UPSTREAM_SHORT=$SHORT"
+            echo "BLENDER_VERDIR=$VERDIR"
+            echo "VERSION_NAME=$VERSION_NAME"
+            echo "VERSION_CODE=$VERSION_CODE"
+          } >> "$GITHUB_ENV"
+          echo "blender/blender $BLENDER_REF @ $SHA, version $VERSION_NAME" > "$RUNNER_TEMP/upstream.txt"
+
+          for p in blender-android-port.patch blender-android-saf-native.patch blender-android-saf-hook.patch blender-android-saf-java.patch; do
+            if ! git apply --check -p1 "$WORK/port-repo/patches/$p"; then
+              echo "ERROR: patch $p does not apply cleanly to upstream commit $SHA"
+              exit 1
+            fi
+            git apply -p1 "$WORK/port-repo/patches/$p"
+            echo "APPLIED $p"
+          done
+          git status --short | head -20
+
+      - name: Vulkan header refresh for android_arm64 deps (from lib/linux_x64)
+        run: |
+          set -euo pipefail
+          cd "$WORK/blender/lib"
+          mkdir -p android_arm64/vulkan/include/vulkan
+          cp -f linux_x64/vulkan/include/vulkan/*.h android_arm64/vulkan/include/vulkan/
+          cp -R linux_x64/vulkan/include/vk_video android_arm64/vulkan/include/
+          grep -m1 'VK_HEADER_VERSION ' android_arm64/vulkan/include/vulkan/vulkan_core.h
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: blender-android-ccache-v1-${{ github.run_id }}
+          restore-keys: |
+            blender-android-ccache-v1-
+
+      - name: Configure CMake (official platform_android_toolchain.cmake, Release)
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          cd "$WORK"
+          if ! run_logged "Configuring CMake (platform_android_toolchain.cmake, Release, ccache launcher)" "$WORK/logs/configure.log" \
+              cmake -G Ninja -B "$WORK/build_android" -S "$WORK/blender" \
+                -DCMAKE_TOOLCHAIN_FILE="$WORK/blender/build_files/cmake/platform/platform_android_toolchain.cmake" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DANDROID_NDK_ROOT="$ANDROID_NDK_ROOT" \
+                -DTEST_PYTHON_EXE=/usr/bin/python3 \
+                -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+                -DCMAKE_CXX_COMPILER_LAUNCHER=ccache; then
+            tail -120 "$WORK/logs/configure.log"
+            exit 1
+          fi
+          tail -15 "$WORK/logs/configure.log"
+          grep -E '^(CMAKE_INSTALL_PREFIX|PYTHON_EXECUTABLE|ANDROID_NDK|CMAKE_CXX_COMPILER):' "$WORK/build_android/CMakeCache.txt" || true
+          echo "Total ninja edges for target 'blender': $(ninja -C "$WORK/build_android" -n blender | wc -l)"
+          df -h /
+
+      - name: Compile Blender pass 1/3 (up to 125 min)
+        continue-on-error: true
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          set +e
+          run_logged "Compile pass 1/3: ninja -j${NINJA_JOBS} blender" "$WORK/logs/ninja-pass1.log" \
+            timeout --signal=TERM 7500 ninja -C "$WORK/build_android" -j"$NINJA_JOBS" blender
+          rc=$?
+          set -e
+          echo "pass1 rc=$rc"
+          echo "Remaining commands for target blender: $(ninja -C "$WORK/build_android" -n blender | wc -l)"
+          ccache -s || true
+          tail -5 "$WORK/logs/ninja-pass1.log" || true
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+            echo "pass1 failed with non-timeout error rc=$rc"; tail -60 "$WORK/logs/ninja-pass1.log"; exit "$rc"
+          fi
+          exit 0
+
+      - name: Save ccache (after pass 1)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: blender-android-ccache-v1-${{ github.run_id }}-p1
+
+      - name: Compile Blender pass 2/3 (up to 125 min)
+        continue-on-error: true
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          set +e
+          run_logged "Compile pass 2/3: ninja -j${NINJA_JOBS} blender" "$WORK/logs/ninja-pass2.log" \
+            timeout --signal=TERM 7500 ninja -C "$WORK/build_android" -j"$NINJA_JOBS" blender
+          rc=$?
+          set -e
+          echo "pass2 rc=$rc"
+          echo "Remaining commands for target blender: $(ninja -C "$WORK/build_android" -n blender | wc -l)"
+          ccache -s || true
+          tail -5 "$WORK/logs/ninja-pass2.log" || true
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+            echo "pass2 failed with non-timeout error rc=$rc"; tail -60 "$WORK/logs/ninja-pass2.log"; exit "$rc"
+          fi
+          exit 0
+
+      - name: Save ccache (after pass 2)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: blender-android-ccache-v1-${{ github.run_id }}-p2
+
+      - name: Compile Blender pass 3/3 (final, up to 70 min)
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          set +e
+          run_logged "Compile pass 3/3 (final): ninja -j${NINJA_JOBS} blender" "$WORK/logs/ninja-pass3.log" \
+            timeout --signal=TERM 4200 ninja -C "$WORK/build_android" -j"$NINJA_JOBS" blender
+          rc=$?
+          set -e
+          echo "pass3 rc=$rc"
+          ccache -s || true
+          if [ "$rc" -ne 0 ]; then
+            echo "ERROR: compile did not complete (rc=$rc). Remaining commands: $(ninja -C "$WORK/build_android" -n blender | wc -l)"
+            tail -80 "$WORK/logs/ninja-pass3.log"
+            exit 1
+          fi
+          echo "Blender target built."
+
+      - name: Strip libblender.so, build bridge libs and OSL .oso objects
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          NDK_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cd "$WORK"
+          ls -la build_android/lib/libblender.so
+          if ! run_logged "Stripping build_android/lib/libblender.so" "$WORK/logs/strip.log" \
+              "$NDK_BIN/llvm-strip" --strip-unneeded "$WORK/build_android/lib/libblender.so"; then
+            tail -20 "$WORK/logs/strip.log"; exit 1
+          fi
+          ls -la build_android/lib/libblender.so
+          if ! run_logged "Building Python bridge libs (draco, meshopt)" "$WORK/logs/ninja-bridges.log" \
+              ninja -C "$WORK/build_android" -j"$NINJA_JOBS" lib/libbf_intern_draco_bridge.so lib/libbf_intern_meshopt_bridge.so; then
+            tail -60 "$WORK/logs/ninja-bridges.log"; exit 1
+          fi
+          ninja -C "$WORK/build_android" -t targets all | grep -oE '^[^:]*\.oso:' | tr -d ':' | sed "s|.*/build_android/||" | sort -u > "$WORK/logs/oso-targets.txt"
+          OSO_COUNT=$(wc -l < "$WORK/logs/oso-targets.txt")
+          echo "OSL .oso targets: $OSO_COUNT"
+          if [ "$OSO_COUNT" -gt 0 ]; then
+            if ! run_logged "Building $OSO_COUNT OSL .oso shader objects (host oslc)" "$WORK/logs/ninja-oso.log" \
+                ninja -C "$WORK/build_android" -j"$NINJA_JOBS" $(cat "$WORK/logs/oso-targets.txt"); then
+              tail -60 "$WORK/logs/ninja-oso.log"; exit 1
+            fi
+          fi
+          df -h /
+
+      - name: Install Blender into build_android/bin and stage Gradle project
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          cd "$WORK"
+          if ! run_logged "cmake --install (stage portable runtime tree)" "$WORK/logs/install.log" \
+              cmake --install "$WORK/build_android"; then
+            tail -80 "$WORK/logs/install.log"; exit 1
+          fi
+          tail -5 "$WORK/logs/install.log" || true
+          INSTALL_PREFIX=$(grep '^CMAKE_INSTALL_PREFIX:PATH=' "$WORK/build_android/CMakeCache.txt" | cut -d= -f2)
+          INSTALL_TARGET_DIR="$INSTALL_PREFIX/$BLENDER_VERDIR"
+          echo "INSTALL_PREFIX=$INSTALL_PREFIX"
+          echo "INSTALL_TARGET_DIR=$INSTALL_TARGET_DIR"
+          du -sh "$INSTALL_TARGET_DIR" "$INSTALL_PREFIX"
+          echo "LFS pointer files in install tree:"
+          PTR=$(grep -rl '^version https://git-lfs.github.com/spec/v1' "$INSTALL_PREFIX" 2>/dev/null | wc -l || true)
+          echo "$PTR"
+          if [ "$PTR" -ne 0 ]; then
+            grep -rl '^version https://git-lfs.github.com/spec/v1' "$INSTALL_PREFIX" 2>/dev/null | head -20
+            echo "ERROR: LFS pointer files found in install tree"; exit 1
+          fi
+          ls "$INSTALL_TARGET_DIR/datafiles/startup.blend" "$INSTALL_TARGET_DIR/python/bin" "$INSTALL_PREFIX/libblender.so"
+          begin "Staging Gradle project (platform_android_stage.cmake)"
+          cmake \
+            -DGRADLE_SOURCE_DIR="$WORK/blender/release/android" \
+            -DGRADLE_STAGING_DIR="$WORK/build_android/gradle" \
+            -DINSTALL_TARGET_DIR="$INSTALL_TARGET_DIR" \
+            -DANDROID_NDK_ROOT="$ANDROID_NDK_ROOT" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_ARCH_TRIPLE=aarch64-linux-android \
+            -P "$WORK/blender/build_files/cmake/platform/platform_android_stage.cmake" 2>&1 | tee "$WORK/logs/stage.log"
+          du -sh "$WORK/build_android/gradle"
+
+      - name: Gradle assembleRelease (JDK 21, Maven mirror init script)
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
+          settingsEvaluated { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                  google()
+                  mavenCentral()
+              }
+              try {
+                  settings.dependencyResolutionManagement.repositories {
+                      maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                      google()
+                      mavenCentral()
+                  }
+              } catch (Exception ignored) {
+              }
+          }
+          allprojects {
+              buildscript {
+                  repositories {
+                      maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                      google()
+                  }
+              }
+              repositories {
+                  maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                  google()
+              }
+          }
+          EOF
+          echo "JAVA_HOME=$JAVA_HOME"
+          java -version
+          cd "$WORK/build_android/gradle"
+          chmod +x gradlew
+          if ! run_logged "Gradle assembleRelease" "$WORK/logs/gradle.log" \
+              ./gradlew --no-daemon -p . assembleRelease \
+                "-PblenderVersionName=$VERSION_NAME" \
+                "-PblenderVersionCode=$VERSION_CODE" \
+                "-PblenderMinSdk=29" \
+                "-PblenderAbi=arm64-v8a"; then
+            tail -80 "$WORK/logs/gradle.log"; exit 1
+          fi
+          tail -15 "$WORK/logs/gradle.log"
+          ls -la "$WORK/build_android/gradle/app/build/outputs/apk/release/"
+
+      - name: Verify APK (badging, signature, contents, ELF arch, exported symbol)
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          NDK_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          APK="$WORK/build_android/gradle/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          ls -la "$APK"
+          "$BT/aapt2" dump badging "$APK" > "$WORK/logs/badging.txt"
+          grep -E "^package:|^sdkVersion|^targetSdkVersion|^native-code|^launchable-activity" "$WORK/logs/badging.txt"
+          "$BT/apksigner" verify --verbose --print-certs "$APK" > "$WORK/logs/apksigner.txt" 2>&1
+          head -20 "$WORK/logs/apksigner.txt"
+          unzip -l "$APK" > "$WORK/logs/apk-contents.txt"
+          grep -E "lib/arm64-v8a/libblender.so|lib/arm64-v8a/libc\+\+_shared.so|lib/arm64-v8a/libpython3|assets/extract/.*/datafiles/startup.blend" "$WORK/logs/apk-contents.txt" || true
+          LIBSO="$WORK/build_android/gradle/app/src/main/jniLibs/arm64-v8a/libblender.so"
+          "$NDK_BIN/llvm-readelf" -h "$LIBSO" | grep -E "Class:|Data:|Type:|Machine:" | tee "$WORK/logs/readelf.txt"
+          "$NDK_BIN/llvm-nm" -D --defined-only "$LIBSO" | grep -E "_ZNSt6__ndk113__hash_memoryEPKvm|SDL_main" | tee "$WORK/logs/nm-exports.txt"
+          SIZE=$(stat -c %s "$APK")
+          echo "APK size bytes: $SIZE"
+          grep -q "package: name='org.blender.blender'" "$WORK/logs/badging.txt"
+          grep -q "versionName='$VERSION_NAME'" "$WORK/logs/badging.txt"
+          grep -q "native-code: 'arm64-v8a'" "$WORK/logs/badging.txt"
+          grep -q "AArch64" "$WORK/logs/readelf.txt"
+          grep -q "_ZNSt6__ndk113__hash_memoryEPKvm" "$WORK/logs/nm-exports.txt"
+          grep -q "Verifies" "$WORK/logs/apksigner.txt"
+          [ "$SIZE" -gt 50000000 ]
+          echo "ALL APK CHECKS PASSED"
+
+      - name: Publish GitHub Release (new tag) with APK + SHA256SUMS
+        run: |
+          source "$RUNNER_TEMP/helpers.sh"
+          APK="$WORK/build_android/gradle/app/build/outputs/apk/release/app-release.apk"
+          ASSET="blender-${VERSION_NAME}-android-arm64-v8a.apk"
+          TAG="${RELEASE_TAG_INPUT:-v${VERSION_NAME}-android-${UPSTREAM_SHORT}}"
+          echo "TAG=$TAG"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          rm -rf "$WORK/release-out"
+          mkdir -p "$WORK/release-out"
+          cp -f "$APK" "$WORK/release-out/$ASSET"
+          (cd "$WORK/release-out" && sha256sum "$ASSET" > SHA256SUMS.txt)
+          SHA256=$(cut -d' ' -f1 "$WORK/release-out/SHA256SUMS.txt")
+          SIZE=$(stat -c %s "$WORK/release-out/$ASSET")
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+          echo "SHA256=$SHA256" >> "$GITHUB_ENV"
+          echo "SIZE=$SIZE" >> "$GITHUB_ENV"
+
+          APKSIGNER=$(grep -E "Verifies|Verified using" "$WORK/logs/apksigner.txt" | tr '\n' ' ')
+          NOTES="$WORK/release-out/release-notes.md"
+          cat > "$NOTES" <<EOF
+          # Blender ${VERSION_NAME} for Android arm64-v8a — CI build from official \`android\` branch
+
+          Real cross-compiled APK built from source **in GitHub Actions** (\`ubuntu-latest\`, NDK ${ANDROID_NDK_VERSION}) from the official upstream branch.
+
+          ## Build provenance
+          - Upstream repo: \`https://projects.blender.org/blender/blender.git\` (GitHub mirror: \`blender/blender\`)
+          - Upstream ref: \`${BLENDER_REF}\` @ commit \`${UPSTREAM_SHA}\`
+          - Upstream version (from \`source/blender/blenkernel/BKE_blender_version.h\`): \`${VERSION_NAME}\` (versionCode ${VERSION_CODE})
+          - Prebuilt deps: official \`lib-android_arm64\` (\`--depth 1\`, LFS) + \`lib-linux_x64\` as host deps (host tools, host \`oslc\`, host python) + Vulkan 1.4 headers copied from \`lib/linux_x64/vulkan\` into \`lib/android_arm64/vulkan\` (same fix as \`STATUS.md\` §3.2)
+          - Port patches applied in strict order (**4/4 clean** via \`git apply -p1\`):
+            1. \`patches/blender-android-port.patch\`
+            2. \`patches/blender-android-saf-native.patch\`
+            3. \`patches/blender-android-saf-hook.patch\`
+            4. \`patches/blender-android-saf-java.patch\`
+          - CMake: \`-G Ninja -DCMAKE_TOOLCHAIN_FILE=blender/build_files/cmake/platform/platform_android_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DTEST_PYTHON_EXE=/usr/bin/python3\` (ccache launcher enabled)
+          - Target built: \`ninja blender\` + \`lib/libbf_intern_draco_bridge.so\` + \`lib/libbf_intern_meshopt_bridge.so\` + all OSL \`.oso\` targets; \`llvm-strip --strip-unneeded\` on \`libblender.so\`; \`cmake --install\`; official \`platform_android_stage.cmake\`; Gradle 9.4.1 + AGP 9.2.0 on JDK 21, \`assembleRelease\` (compileSdk 36, minSdk 29, targetSdk 36)
+          - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ## Verification performed in CI
+          - \`aapt2 dump badging\`: package \`org.blender.blender\`, versionName \`${VERSION_NAME}\`, versionCode ${VERSION_CODE}, native-code \`arm64-v8a\`, minSdk 29, targetSdk 36
+          - \`apksigner verify\`: ${APKSIGNER}
+          - Main native library \`lib/arm64-v8a/libblender.so\`: ELF64 AArch64, exports \`_ZNSt6__ndk113__hash_memoryEPKvm\` (runtime shim required by prebuilt deps, see STATUS.md §3.13)
+          - No Git LFS pointer files in the installed runtime tree
+
+          ## Notes
+          - Signed with the Android debug keystore (\`signingConfigs.debug\` as configured by upstream \`release/android/app/build.gradle\`); debug-signed, debuggable release build, installable with \`adb install\`.
+          - **Not tested on a physical Android device** in CI (no device attached); only static APK/ELF verification was performed.
+          - SHA-256: \`${SHA256}\` (see \`SHA256SUMS.txt\`). Size: ${SIZE} bytes.
+          EOF
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "$WORK/release-out/$ASSET" "$WORK/release-out/SHA256SUMS.txt"
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+              --title "Blender ${VERSION_NAME} for Android arm64-v8a (upstream android @ ${UPSTREAM_SHORT}, CI build)" \
+              --notes-file "$NOTES" \
+              "$WORK/release-out/$ASSET" "$WORK/release-out/SHA256SUMS.txt"
+          fi
+          sleep 5
+          OUT=""
+          for i in 1 2 3 4 5; do
+            OUT=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>/dev/null) && [ -n "$OUT" ] && break
+            sleep 3
+          done
+          printf '%s' "$OUT" > "$WORK/logs/release.json"
+          TAG="$TAG" ASSET="$ASSET" SHA256="$SHA256" python3 - <<'PY'
+          import json, os, sys
+          d = json.load(open(os.environ["WORK"] + "/logs/release.json"))
+          print("RELEASE", d.get("tag_name"), d.get("html_url"))
+          assets = {a["name"]: a for a in d.get("assets", [])}
+          for a in assets.values():
+              print("ASSET", a["name"], "size=", a["size"], "state=", a.get("state"), "digest=", a.get("digest"), "url=", a.get("browser_download_url"))
+          a = assets.get(os.environ["ASSET"])
+          assert a, "asset not found in release"
+          assert a.get("state") == "uploaded", "asset state is not uploaded"
+          dig = (a.get("digest") or "").lower()
+          assert dig == "sha256:" + os.environ["SHA256"].lower(), f"digest mismatch: {dig}"
+          assert int(a["size"]) == int(os.environ["SIZE"]), "size mismatch"
+          print("ASSET_VERIFIED_OK", a["browser_download_url"], a["size"], dig)
+          PY
+          {
+            echo "### Blender Android APK build result"
+            echo ""
+            echo "- Tag: \`$TAG\`"
+            echo "- Asset: \`$ASSET\` (${SIZE} bytes)"
+            echo "- SHA-256: \`$SHA256\`"
+            echo "- Upstream: \`$BLENDER_REF\` @ \`$UPSTREAM_SHA\` (Blender $VERSION_NAME)"
+            echo "- Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/$TAG"
+          } >> "$GITHUB_STEP_SUMMARY"
+          begin "Done: release published $TAG"
+
+      - name: Upload APK + reports artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-android-apk
+          path: |
+            release-out/*
+            logs/badging.txt
+            logs/apksigner.txt
+            logs/readelf.txt
+            logs/nm-exports.txt
+            logs/configure.log
+            logs/gradle.log
+          if-no-files-found: warn
+          compression-level: 0
+
+      - name: Upload log tails (on failure)
+        if: failure()
+        run: |
+          for f in logs/*.log; do [ -f "$f" ] && tail -n 4000 "$f" > "$f.tail"; done
+          ls -la logs/*.tail || true
+      - name: Upload log tails artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-android-logs
+          path: logs/*.tail
+          if-no-files-found: ignore
