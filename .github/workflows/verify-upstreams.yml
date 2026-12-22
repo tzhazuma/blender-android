@@ -24,6 +24,8 @@ jobs:
           path: port-repo
 
       - name: Checkout and verify three refs sequentially in one clone
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
         run: |
           set -uo pipefail
           PORT="$GITHUB_WORKSPACE/port-repo"
@@ -50,7 +52,7 @@ jobs:
             echo "- 补丁原基线为官方 android 分支提交 \`258eef0840bd\`（见 patches/README.md）。核对包含原基线、当前 android 分支 HEAD 和 v5.3.0 标签。"
             echo "- 仅做源码级补丁与 Android 平台构建文件核对；完整 Blender APK 需要预编译依赖库与长链接，本轮未重编，也未连接真机。"
             echo ""
-            for f in "$GITHUB_WORKSPACE"/reports/baseline-pin.md "$GITHUB_WORKSPACE"/reports/android-branch-head.md "$GITHUB_WORKSPACE"/reports/tag-v5.3.0.md; do [ -f "$f" ] && { cat "$f"; echo ""; }; done
+            for f in "$GITHUB_WORKSPACE"/reports/baseline-pin.md "$GITHUB_WORKSPACE"/reports/android-branch-head.md "$GITHUB_WORKSPACE"/reports/tag-v5.3.0.md; do if [ -f "$f" ]; then cat "$f"; echo ""; fi; done
           } > "$GITHUB_WORKSPACE/full-report.md"
 
           cat "$GITHUB_WORKSPACE/full-report.md" >> "$GITHUB_STEP_SUMMARY"
