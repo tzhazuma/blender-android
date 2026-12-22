@@ -16,8 +16,9 @@ order=(
 )
 
 idx="$(mktemp /tmp/b-index-XXXXXX)"
-git read-tree HEAD
+rm -f "$idx"
 export GIT_INDEX_FILE="$idx"
+git read-tree HEAD
 
 declare -A chain_res
 chain_ok=1

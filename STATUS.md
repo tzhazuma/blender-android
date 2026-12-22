@@ -1306,3 +1306,9 @@ curl -X POST "https://uploads.github.com/repos/tzhazuma/blender-android/releases
 - 上游当前 `android` 分支 HEAD 已前进（核对时为 `2ca6aa7b2800179e5e80ceff261168b274265e7a`，领先基线 14 个提交；`v5.3.1` tag 也已发布）。
 - 已加入 `.github/workflows/verify-upstreams.yml`（手动触发）：在 GitHub 云端分别对原基线、当前 `android` 分支 HEAD、`v5.3.0` 跑 4 个补丁的单独与顺序应用检查，汇总更新到带 `upstream-verification` 标签的固定 Issue。
 - 本机未重编完整 Blender APK（需预编译依赖库与多步交叉链接；当前 Release `android-v2` 仍是上次真机验证构建）。补丁脚本在 Linux 语法检查通过。
+
+### 云端核对补充（2026-12-22，run 51053951702）
+
+- 4 个补丁在原基线 `258eef08` 和当前官方 `android` 分支 HEAD `2ca6aa7b2800` 上**单独 `git apply --check` 全部通过**；`platform_android_toolchain.cmake` 与 `release/android/` 均存在。
+- `v5.3.0` mainline tag 无 `platform_android_toolchain.cmake` / `release/android/`（Android 后端只在 `android` 分支），因此 `port`、`saf-native`、`saf-java` 不适用该 tag，`saf-hook` 适用——印证本移植应继续跟踪官方 `android` 分支。
+- 首次临时 index 链式检查脚本有 `GIT_INDEX_FILE` export 顺序笔误已修正并重新运行验证。
