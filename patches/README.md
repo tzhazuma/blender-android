@@ -8,8 +8,12 @@ They are against `android` branch HEAD `258eef08`
 ("Cleanup: Deps: Clarify that the ISPC cross-compilation patch only affects NDK sysroot on macOS")
 and are rooted at the Blender source tree, so all four are applied with `-p1` from `blender/`.
 
-All four have been verified to apply **in this order** to a pristine checkout, and the result
+All four port patches have been verified to apply **in this order** to a pristine checkout, and the result
 was byte-compared against the working tree this repository was built from.
+
+A fifth patch, `blender-android-ndk28-compile-fixes.patch`, is applied **after** the four port
+patches by the CI build. It contains compile-only fixes needed for newer upstream `android` branch
+commits with NDK r28 (Clang 19), where the original macOS working tree had no such change.
 
 | # | Patch | Contents |
 |---|---|---|
@@ -17,6 +21,7 @@ was byte-compared against the working tree this repository was built from.
 | 2 | `blender-android-saf-native.patch` | Native SAF bridge (`source/creator/creator_android_saf.{cc,hh}` + non-Android stub) and its two lines in `source/creator/CMakeLists.txt`. |
 | 3 | `blender-android-saf-hook.patch` | Call sites: `File > Open` and `File > Save As` in `wm_files.cc`, the file-browser hook in `file_ops.cc`, and the include path that lets the editors see the bridge header. |
 | 4 | `blender-android-saf-java.patch` | The Java half in `release/android/.../BlenderActivity.java`: six JNI methods, the two pickers and the file copy/publish logic. |
+| 5 | `blender-android-ndk28-compile-fixes.patch` | Clang 19 compile fixes for newer `android` branch code: `source/blender/blenlib/intern/kdtree.cc` uses `this->allocator->template allocate_array<Node>(...)` (dependent template name). |
 
 ## What each source change is for
 
@@ -81,6 +86,7 @@ git apply -p1 /path/to/blender-android-port.patch
 git apply -p1 /path/to/blender-android-saf-native.patch
 git apply -p1 /path/to/blender-android-saf-hook.patch
 git apply -p1 /path/to/blender-android-saf-java.patch
+git apply -p1 /path/to/blender-android-ndk28-compile-fixes.patch   # only needed on android branch commits >= 2ca6aa7b
 ```
 
 `--check` passes for each patch in that order against `258eef08`.

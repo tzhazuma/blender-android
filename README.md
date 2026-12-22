@@ -2,12 +2,13 @@
 
 Unofficial Android port of [Blender](https://www.blender.org/) built from the official
 [`blender/blender` `android` branch](https://projects.blender.org/blender/blender/src/branch/android)
-with four source patches (see `patches/README.md`) and the official prebuilt
+with the port patches in `patches/` (see `patches/README.md`) and the official prebuilt
 `lib-android_arm64` dependency archive.
 
 - `patches/` — the four patches applied on top of the upstream `android` branch
   (`blender-android-port`, `blender-android-saf-native`, `blender-android-saf-hook`,
-  `blender-android-saf-java`), applied in that order with `git apply -p1`.
+  `blender-android-saf-java`), applied in that order with `git apply -p1`; newer `android`
+  branch commits also need `blender-android-ndk28-compile-fixes.patch` (Clang 19 compile fix).
 - `STATUS.md` — detailed port log from the original macOS build (CMake/Ninja commands,
   pitfalls §3.1–§3.15, runtime verification notes).
 - `.github/workflows/build-blender-android.yml` — full cross-compile workflow run on

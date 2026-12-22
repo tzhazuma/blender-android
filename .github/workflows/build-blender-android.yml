@@ -248,7 +248,7 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "blender/blender $BLENDER_REF @ $SHA, version $VERSION_NAME" > "$RUNNER_TEMP/upstream.txt"
 
-          for p in blender-android-port.patch blender-android-saf-native.patch blender-android-saf-hook.patch blender-android-saf-java.patch; do
+          for p in blender-android-port.patch blender-android-saf-native.patch blender-android-saf-hook.patch blender-android-saf-java.patch blender-android-ndk28-compile-fixes.patch; do
             if ! git apply --check -p1 "$WORK/port-repo/patches/$p"; then
               echo "ERROR: patch $p does not apply cleanly to upstream commit $SHA"
               exit 1
@@ -302,7 +302,7 @@ jobs:
           source "$RUNNER_TEMP/helpers.sh"
           set +e
           run_logged "Compile pass 1/3: ninja -j${NINJA_JOBS} blender" "$WORK/logs/ninja-pass1.log" \
-            timeout --signal=TERM 7500 ninja -C "$WORK/build_android" -j"$NINJA_JOBS" blender
+            timeout --signal=TERM 7500 ninja -k 0 -C "$WORK/build_android" -j"$NINJA_JOBS" blender
           rc=$?
           set -e
           echo "pass1 rc=$rc"
@@ -310,7 +310,10 @@ jobs:
           ccache -s || true
           tail -5 "$WORK/logs/ninja-pass1.log" || true
           if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
-            echo "pass1 failed with non-timeout error rc=$rc"; tail -60 "$WORK/logs/ninja-pass1.log"; exit "$rc"
+            echo "pass1 failed with compile error(s) rc=$rc (ninja -k 0 collected all errors):"
+            grep -E "^FAILED:" "$WORK/logs/ninja-pass1.log" | head -60 || true
+            grep -E "error:|Error " "$WORK/logs/ninja-pass1.log" | head -80 || true
+            tail -40 "$WORK/logs/ninja-pass1.log"; exit "$rc"
           fi
           exit 0
 
@@ -328,7 +331,7 @@ jobs:
           source "$RUNNER_TEMP/helpers.sh"
           set +e
           run_logged "Compile pass 2/3: ninja -j${NINJA_JOBS} blender" "$WORK/logs/ninja-pass2.log" \
-            timeout --signal=TERM 7500 ninja -C "$WORK/build_android" -j"$NINJA_JOBS" blender
+            timeout --signal=TERM 7500 ninja -k 0 -C "$WORK/build_android" -j"$NINJA_JOBS" blender
           rc=$?
           set -e
           echo "pass2 rc=$rc"
@@ -336,7 +339,10 @@ jobs:
           ccache -s || true
           tail -5 "$WORK/logs/ninja-pass2.log" || true
           if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
-            echo "pass2 failed with non-timeout error rc=$rc"; tail -60 "$WORK/logs/ninja-pass2.log"; exit "$rc"
+            echo "pass2 failed with compile error(s) rc=$rc (ninja -k 0 collected all errors):"
+            grep -E "^FAILED:" "$WORK/logs/ninja-pass2.log" | head -60 || true
+            grep -E "error:|Error " "$WORK/logs/ninja-pass2.log" | head -80 || true
+            tail -40 "$WORK/logs/ninja-pass2.log"; exit "$rc"
           fi
           exit 0
 
@@ -353,13 +359,15 @@ jobs:
           source "$RUNNER_TEMP/helpers.sh"
           set +e
           run_logged "Compile pass 3/3 (final): ninja -j${NINJA_JOBS} blender" "$WORK/logs/ninja-pass3.log" \
-            timeout --signal=TERM 4200 ninja -C "$WORK/build_android" -j"$NINJA_JOBS" blender
+            timeout --signal=TERM 4200 ninja -k 0 -C "$WORK/build_android" -j"$NINJA_JOBS" blender
           rc=$?
           set -e
           echo "pass3 rc=$rc"
           ccache -s || true
           if [ "$rc" -ne 0 ]; then
             echo "ERROR: compile did not complete (rc=$rc). Remaining commands: $(ninja -C "$WORK/build_android" -n blender | wc -l)"
+            grep -E "^FAILED:" "$WORK/logs/ninja-pass3.log" | head -60 || true
+            grep -E "error:|Error " "$WORK/logs/ninja-pass3.log" | head -80 || true
             tail -80 "$WORK/logs/ninja-pass3.log"
             exit 1
           fi
