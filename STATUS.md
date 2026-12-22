@@ -1312,3 +1312,7 @@ curl -X POST "https://uploads.github.com/repos/tzhazuma/blender-android/releases
 - 4 个补丁在原基线 `258eef08` 和当前官方 `android` 分支 HEAD `2ca6aa7b2800` 上**单独 `git apply --check` 全部通过**；`platform_android_toolchain.cmake` 与 `release/android/` 均存在。
 - `v5.3.0` mainline tag 无 `platform_android_toolchain.cmake` / `release/android/`（Android 后端只在 `android` 分支），因此 `port`、`saf-native`、`saf-java` 不适用该 tag，`saf-hook` 适用——印证本移植应继续跟踪官方 `android` 分支。
 - 首次临时 index 链式检查脚本有 `GIT_INDEX_FILE` export 顺序笔误已修正并重新运行验证。
+
+### 最终顺序链复核（2026-12-22，run 51054922310）
+
+临时 index 顺序修正后，4 个补丁在官方 `android` 分支原基线 `258eef08` 和**当前分支 HEAD `2ca6aa7b`** 上均 **4/4 单独 `git apply --check` 通过 + 4/4 按序 `git apply --cached` 通过**。说明移植补丁本身无需改动即可对齐到当前 `android` 分支最新提交；仅需在构建时重新做完整 Android 依赖交叉编译（本轮未重编多 GB 依赖与 APK）。详细表格见仓库 `upstream-verification` Issue。
