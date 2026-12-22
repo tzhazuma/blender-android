@@ -422,7 +422,7 @@ jobs:
             grep -rl '^version https://git-lfs.github.com/spec/v1' "$INSTALL_PREFIX" 2>/dev/null | head -20
             echo "ERROR: LFS pointer files found in install tree"; exit 1
           fi
-          ls "$INSTALL_TARGET_DIR/datafiles/startup.blend" "$INSTALL_TARGET_DIR/python/bin" "$INSTALL_PREFIX/libblender.so"
+          ls -d "$INSTALL_TARGET_DIR/datafiles/colormanagement/config.ocio" "$INSTALL_TARGET_DIR/scripts/startup" "$INSTALL_TARGET_DIR/python/bin/python3.13" "$INSTALL_TARGET_DIR" "$INSTALL_PREFIX/libblender.so"
           begin "Staging Gradle project (platform_android_stage.cmake)"
           cmake \
             -DGRADLE_SOURCE_DIR="$WORK/blender/release/android" \
@@ -496,7 +496,7 @@ jobs:
           "$BT/apksigner" verify --verbose --print-certs "$APK" > "$WORK/logs/apksigner.txt" 2>&1
           head -20 "$WORK/logs/apksigner.txt"
           unzip -l "$APK" > "$WORK/logs/apk-contents.txt"
-          grep -E "lib/arm64-v8a/libblender.so|lib/arm64-v8a/libc\+\+_shared.so|lib/arm64-v8a/libpython3|assets/extract/.*/datafiles/startup.blend" "$WORK/logs/apk-contents.txt" || true
+          grep -E "lib/arm64-v8a/libblender.so|lib/arm64-v8a/libc\+\+_shared.so|lib/arm64-v8a/libpython3|assets/extract/.*/scripts/startup/bl_app_templates_system/Video_Editing/startup.blend|assets/extract/.*/datafiles/colormanagement/config.ocio" "$WORK/logs/apk-contents.txt" || true
           LIBSO="$WORK/build_android/gradle/app/src/main/jniLibs/arm64-v8a/libblender.so"
           "$NDK_BIN/llvm-readelf" -h "$LIBSO" | grep -E "Class:|Data:|Type:|Machine:" | tee "$WORK/logs/readelf.txt"
           "$NDK_BIN/llvm-nm" -D --defined-only "$LIBSO" | grep -E "_ZNSt6__ndk113__hash_memoryEPKvm|SDL_main" | tee "$WORK/logs/nm-exports.txt"
