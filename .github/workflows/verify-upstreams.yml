@@ -1,0 +1,97 @@
+name: Verify Blender Android patches against upstream refs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: blender-patch-verify
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: baseline-pin
+            ref: "258eef0840bd24cdf65b1d7e017fd6335d0098b5"
+          - name: android-branch-head
+            ref: "android"
+          - name: tag-v5.3.0
+            ref: "v5.3.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: port-repo
+
+      - name: Checkout upstream ref (blob-less shallow)
+        working-directory: ${{ github.workspace }}
+        env:
+          REF: ${{ matrix.ref }}
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout https://github.com/blender/blender.git blender-src
+          cd blender-src
+          git fetch --depth 1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+          git rev-parse HEAD
+
+      - name: Run patch checks
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/reports"
+          chmod +x "$GITHUB_WORKSPACE/port-repo/scripts/ci-verify-patches.sh"
+          bash "$GITHUB_WORKSPACE/port-repo/scripts/ci-verify-patches.sh" "$GITHUB_WORKSPACE/blender-src" "${{ matrix.name }}" "$GITHUB_WORKSPACE/reports/${{ matrix.name }}.md"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verify-${{ matrix.name }}
+          path: reports/${{ matrix.name }}.md
+
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: check
+    if: always()
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verify-*
+          merge-multiple: true
+          path: reports
+
+      - name: Update single tracking issue
+        run: |
+          set -euo pipefail
+          {
+            echo "# Blender Android 移植补丁上游核对报告"
+            echo ""
+            echo "- 生成时间（UTC）：$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- 工作流运行：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- 补丁原基线为官方 android 分支提交 \`258eef08\`（见 patches/README.md）。核对包含原基线、当前 android 分支 HEAD 和 v5.3.0 标签。"
+            echo "- 仅做源码级补丁与 Android 平台构建文件核对；完整 Blender APK 需要预编译依赖库与长链接，本轮未重编，也未连接真机。"
+            echo ""
+            for f in reports/baseline-pin.md reports/android-branch-head.md reports/tag-v5.3.0.md; do [ -f "$f" ] && { cat "$f"; echo ""; }; done
+          } > full-report.md
+
+          gh label create upstream-verification -R "${{ github.repository }}" --color 0e8a16 --force >/dev/null 2>&1 || true
+          NUM=$(gh issue list -R "${{ github.repository }}" --label upstream-verification --state open --limit 20 --json number,title --jq '[.[] | select(.title=="[Upstream] Blender 补丁上游核对报告")][0].number // empty')
+          if [ -n "$NUM" ]; then
+            gh issue edit "$NUM" -R "${{ github.repository }}" --body-file full-report.md >/dev/null
+          else
+            gh issue create -R "${{ github.repository }}" --title "[Upstream] Blender 补丁上游核对报告" --label upstream-verification --body-file full-report.md >/dev/null
+          fi
+          gh issue list -R "${{ github.repository }}" --label upstream-verification --limit 1 --json number,url
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-patch-verification-all
+          path: full-report.md

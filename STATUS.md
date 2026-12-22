@@ -1299,3 +1299,10 @@ curl -X POST "https://uploads.github.com/repos/tzhazuma/blender-android/releases
 
 **教训：代理的 TUN 模式会同时限制单流带宽和长连接寿命；**
 大文件上传要找一条绕过 TUN 的路（真实 IP + `--interface`），而不是反复重试。
+
+## 2026-12-22 上游分支核对（Linux 端）
+
+- 原补丁基线：官方 `android` 分支 `258eef0840bd24cdf65b1d7e017fd6335d0098b5`（4 个补丁严格顺序见 `patches/README.md`）。
+- 上游当前 `android` 分支 HEAD 已前进（核对时为 `2ca6aa7b2800179e5e80ceff261168b274265e7a`，领先基线 14 个提交；`v5.3.1` tag 也已发布）。
+- 已加入 `.github/workflows/verify-upstreams.yml`（手动触发）：在 GitHub 云端分别对原基线、当前 `android` 分支 HEAD、`v5.3.0` 跑 4 个补丁的单独与顺序应用检查，汇总更新到带 `upstream-verification` 标签的固定 Issue。
+- 本机未重编完整 Blender APK（需预编译依赖库与多步交叉链接；当前 Release `android-v2` 仍是上次真机验证构建）。补丁脚本在 Linux 语法检查通过。
